@@ -23,7 +23,7 @@ from config import (
     MIN_LEVERAGE,
     TradingConfig,
 )
-from delta_client import DeltaIndiaClient
+from delta_client import DeltaAPIError, DeltaIndiaClient
 from strategy import generate_signal
 from trade_manager import TradeManager
 
@@ -154,7 +154,7 @@ with st.sidebar:
     if mode_choice == "Live Trading":
         if not config.has_credentials:
             st.warning(
-                "Add `DELTA_API_KEY` and `DELTA_API_SECRET` in `.env` before enabling live orders.",
+                "Add `DELTA_API_KEY` and `DELTA_API_SECRET` in `.env` (local) or Streamlit Cloud **Secrets** before enabling live orders.",
                 icon=":material/key:",
             )
         live_confirmed = st.checkbox(
@@ -357,6 +357,13 @@ def render_live_dashboard() -> None:
     for err in fetch_errors:
         st.warning(f"Market feed issue ({err})")
 
+    live_api_error = ""
+    try:
+        open_positions = manager.get_open_positions(mark_prices)
+    except DeltaAPIError as exc:
+        open_positions = []
+        live_api_error = str(exc)
+
     # Pause / Halt banners
     if manager.bot_halted:
         st.error(
@@ -365,14 +372,16 @@ def render_live_dashboard() -> None:
         )
     else:
         paused, pause_reason = manager.check_daily_limits(
-            daily_profit_target, max_daily_loss, mark_prices
+            daily_profit_target,
+            max_daily_loss,
+            mark_prices,
+            open_positions=open_positions,
         )
         if paused:
             st.warning(pause_reason, icon=":material/pause_circle:")
 
     # Balance & metrics
-    metrics = manager.get_today_metrics(mark_prices)
-    open_positions = manager.get_open_positions(mark_prices)
+    metrics = manager.get_today_metrics(mark_prices, open_positions=open_positions)
 
     if manager.mode == "PAPER":
         wallet_label = f"₹{manager.get_paper_balance_inr():,.0f}"
@@ -382,9 +391,19 @@ def render_live_dashboard() -> None:
             bal = cached_live_balance(client)
             wallet_label = f"₹{bal['inr_available']:,.0f}"
             mode_delta = f"Delta {bal.get('currency', 'INR')}"
-        except Exception:
+        except Exception as exc:
             wallet_label = "API Error"
             mode_delta = "Check IP / Keys"
+            if not live_api_error:
+                live_api_error = str(exc)
+
+    if live_api_error:
+        st.error(
+            f"Delta India LIVE API error: `{live_api_error}` — "
+            f"If this is an IP whitelist or key error, whitelist **`{public_ip}`** "
+            "on india.delta.exchange (API Management) and verify your Secrets.",
+            icon=":material/warning:",
+        )
 
     # Top KPI Cards
     with st.container(horizontal=True):

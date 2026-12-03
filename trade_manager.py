@@ -251,7 +251,11 @@ class TradeManager:
                 )
                 self._record_event(f"LIVE {sym} position closed on exchange (est. PnL ₹{pnl:+,.2f})")
 
-    def get_today_metrics(self, mark_prices: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
+    def get_today_metrics(
+        self,
+        mark_prices: Optional[Dict[str, float]] = None,
+        open_positions: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         """Calculate today's realized + unrealized PnL, win rate, and intraday PnL series."""
         df = self.load_trades_df()
         today_str = datetime.now(IST).strftime("%Y-%m-%d")
@@ -281,7 +285,8 @@ class TradeManager:
                 drop=True
             )
 
-        open_positions = self.get_open_positions(mark_prices)
+        if open_positions is None:
+            open_positions = self.get_open_positions(mark_prices)
         unrealized_total = sum(float(p.get("unrealized_pnl_inr", 0.0)) for p in open_positions)
         today_net_pnl = round(realized_today + unrealized_total, 2)
 
@@ -300,9 +305,10 @@ class TradeManager:
         daily_profit_target_inr: float,
         max_daily_loss_inr: float,
         mark_prices: Optional[Dict[str, float]] = None,
+        open_positions: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[bool, str]:
         """Return (is_paused, reason) when today's profit target or max loss is reached."""
-        metrics = self.get_today_metrics(mark_prices)
+        metrics = self.get_today_metrics(mark_prices, open_positions=open_positions)
         net_pnl = metrics["today_net_pnl_inr"]
         if daily_profit_target_inr > 0 and net_pnl >= daily_profit_target_inr:
             return (

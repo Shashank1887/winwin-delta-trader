@@ -346,3 +346,52 @@ def test_fetch_perpetual_tickers_and_batch_sorting() -> None:
     frames, errs = client.fetch_ohlcv_batch(["BTCUSD", "SOLUSD"], timeframe="15m", limit=30)
     assert errs == []
     assert set(frames.keys()) == {"BTCUSD", "SOLUSD"}
+
+
+def test_streamlit_live_mode_api_error_does_not_crash(tmp_path: Path) -> None:
+    from delta_client import DeltaAPIError
+
+    sample_df = _make_ohlcv_df(np.linspace(60000.0, 61000.0, 230).tolist())
+    cfg = TradingConfig(
+        api_key="live_key",
+        api_secret="live_secret",
+        trades_log_path=tmp_path / "live_err_trades.csv",
+    )
+    mock_client = MagicMock(spec=DeltaIndiaClient)
+    mock_client.config = cfg
+    mock_client.get_public_ip.return_value = "34.120.10.55"
+    mock_client.fetch_perpetual_tickers.return_value = [
+        {
+            "symbol": "BTCUSD",
+            "mark_price": 61000.0,
+            "mark_change_24h": 1.0,
+            "turnover_usd": 1480000000.0,
+            "product_id": 27,
+            "contract_value": 0.001,
+            "tick_size": 0.5,
+            "product_trading_status": "operational",
+        }
+    ]
+    mock_client.fetch_ohlcv_batch.return_value = ({"BTCUSD": sample_df}, [])
+    mock_client.fetch_open_positions.side_effect = DeltaAPIError(
+        "Delta API error (401) on /v2/positions/margined: ip_not_whitelisted"
+    )
+    mock_client.fetch_inr_wallet_balance.side_effect = DeltaAPIError(
+        "Delta API error (401) on /v2/wallet/balances: ip_not_whitelisted"
+    )
+
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=30)
+    at.session_state["config"] = cfg
+    at.session_state["client"] = mock_client
+    at.session_state["trade_manager"] = TradeManager(
+        client=mock_client, config=cfg, mode="PAPER"
+    )
+
+    at.run(timeout=30)
+    at.get("button_group")[0].set_value("Live Trading").run(timeout=30)
+    at.checkbox(key="live_confirm").check().run(timeout=30)
+
+    assert not at.exception
+    assert at.session_state["trade_manager"].mode == "LIVE"
+    assert any("ip_not_whitelisted" in err.value for err in at.error)
