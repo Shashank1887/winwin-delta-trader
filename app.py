@@ -223,10 +223,10 @@ with st.sidebar:
 
     margin_inr = st.number_input(
         "Margin per trade (INR)",
-        min_value=500.0,
+        min_value=100.0,
         max_value=500000.0,
         value=DEFAULT_MARGIN_INR,
-        step=500.0,
+        step=100.0,
         key="margin_inr_input",
     )
 
@@ -254,19 +254,19 @@ with st.sidebar:
     with col_pt:
         daily_profit_target = st.number_input(
             "Daily target (INR)",
-            min_value=100.0,
+            min_value=25.0,
             max_value=100000.0,
             value=DEFAULT_DAILY_PROFIT_TARGET_INR,
-            step=100.0,
+            step=25.0,
             key="daily_target_input",
         )
     with col_ml:
         max_daily_loss = st.number_input(
             "Max daily loss (INR)",
-            min_value=100.0,
+            min_value=25.0,
             max_value=100000.0,
             value=DEFAULT_MAX_DAILY_LOSS_INR,
-            step=100.0,
+            step=25.0,
             key="max_loss_input",
         )
 
