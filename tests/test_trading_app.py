@@ -395,3 +395,39 @@ def test_streamlit_live_mode_api_error_does_not_crash(tmp_path: Path) -> None:
     assert not at.exception
     assert at.session_state["trade_manager"].mode == "LIVE"
     assert any("ip_not_whitelisted" in err.value for err in at.error)
+
+
+def test_expired_signature_auto_syncs_server_time_and_retries() -> None:
+    import time as time_mod
+
+    cfg = TradingConfig(api_key="k", api_secret="s")
+    mock_session = MagicMock()
+    server_ts = int(time_mod.time()) - 12
+
+    expired_resp = MagicMock()
+    expired_resp.ok = False
+    expired_resp.status_code = 401
+    expired_resp.headers = {}
+    expired_resp.json.return_value = {
+        "success": False,
+        "error": {
+            "code": "expired_signature",
+            "context": {"server_time": server_ts},
+        },
+    }
+
+    ok_resp = MagicMock()
+    ok_resp.ok = True
+    ok_resp.status_code = 200
+    ok_resp.headers = {}
+    ok_resp.json.return_value = {"success": True, "result": []}
+
+    mock_session.request.side_effect = [expired_resp, ok_resp]
+
+    client = DeltaIndiaClient(cfg, session=mock_session)
+    positions = client.fetch_open_positions()
+
+    assert positions == []
+    assert mock_session.request.call_count == 2
+    retry_headers = mock_session.request.call_args_list[1].kwargs["headers"]
+    assert abs(int(retry_headers["timestamp"]) - server_ts) <= 1

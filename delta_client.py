@@ -8,6 +8,7 @@ import json
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
@@ -41,6 +42,7 @@ class DeltaIndiaClient:
         self.session = session or requests.Session()
         self._ccxt_exchange: Optional[ccxt.delta] = None
         self._product_cache: Dict[str, Dict[str, Any]] = {}
+        self._time_offset_sec: int = 0
 
     def _get_ccxt(self) -> ccxt.delta:
         """Lazily initialize ccxt.delta overridden for Delta Exchange India."""
@@ -87,7 +89,7 @@ class DeltaIndiaClient:
                 "Delta India API credentials are missing. Add DELTA_API_KEY and DELTA_API_SECRET to .env."
             )
 
-        ts = timestamp or str(int(time.time()))
+        ts = timestamp or str(int(time.time()) + self._time_offset_sec)
         prehash = f"{method.upper()}{ts}{path}{query_string}{payload}"
         signature = hmac.new(
             self.config.api_secret.encode("utf-8"),
@@ -104,6 +106,24 @@ class DeltaIndiaClient:
             "Accept": "application/json",
         }
 
+    def _sync_time_offset(self, resp: requests.Response, data: Any = None) -> None:
+        """Calibrate local-to-Delta server clock offset from server_time or HTTP Date header."""
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                server_ts = (err.get("context") or {}).get("server_time")
+                if server_ts is not None:
+                    self._time_offset_sec = int(float(server_ts)) - int(time.time())
+                    return
+
+        date_hdr = resp.headers.get("Date") if hasattr(resp, "headers") and resp.headers else None
+        if date_hdr:
+            try:
+                server_dt = parsedate_to_datetime(date_hdr)
+                self._time_offset_sec = int(server_dt.timestamp()) - int(time.time())
+            except Exception:
+                pass
+
     def _request(
         self,
         method: str,
@@ -118,34 +138,41 @@ class DeltaIndiaClient:
         payload = json.dumps(body, separators=(",", ":")) if body is not None else ""
         url = f"{self.base_url}{path}{query_string}"
 
-        if authenticated:
-            headers = self.build_signature(method, path, query_string, payload)
-        else:
-            headers = {
-                "Accept": "application/json",
-                "User-Agent": "winwin-delta-india-bot/1.0",
-            }
+        for attempt in range(2):
+            if authenticated:
+                headers = self.build_signature(method, path, query_string, payload)
+            else:
+                headers = {
+                    "Accept": "application/json",
+                    "User-Agent": "winwin-delta-india-bot/1.0",
+                }
 
-        resp = self.session.request(
-            method=method.upper(),
-            url=url,
-            headers=headers,
-            data=payload if body is not None else None,
-            timeout=timeout,
-        )
+            resp = self.session.request(
+                method=method.upper(),
+                url=url,
+                headers=headers,
+                data=payload if body is not None else None,
+                timeout=timeout,
+            )
 
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            raise DeltaAPIError(
-                f"Invalid JSON from Delta India ({resp.status_code}): {resp.text[:200]}"
-            ) from exc
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise DeltaAPIError(
+                    f"Invalid JSON from Delta India ({resp.status_code}): {resp.text[:200]}"
+                ) from exc
 
-        if not resp.ok or not data.get("success", False):
+            self._sync_time_offset(resp, data)
+
+            if resp.ok and data.get("success", False):
+                return data.get("result")
+
             err = data.get("error", data)
-            raise DeltaAPIError(f"Delta API error ({resp.status_code}) on {path}: {err}")
+            is_expired_sig = isinstance(err, dict) and err.get("code") == "expired_signature"
+            if authenticated and attempt == 0 and is_expired_sig:
+                continue
 
-        return data.get("result")
+            raise DeltaAPIError(f"Delta API error ({resp.status_code}) on {path}: {err}")
 
     def get_public_ip(self, timeout: int = 5) -> str:
         """Return the current machine's public IPv4 address for Delta IP whitelist checks."""
