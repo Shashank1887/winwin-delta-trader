@@ -357,12 +357,13 @@ class DeltaIndiaClient:
         if inr_entry is not None:
             available = float(inr_entry.get("available_balance", 0.0))
             total = float(inr_entry.get("balance", available))
-            return {
-                "currency": "INR",
-                "inr_available": available,
-                "inr_total": total,
-                "raw": balances,
-            }
+            if total > 0 or available > 0 or usd_entry is None:
+                return {
+                    "currency": "INR",
+                    "inr_available": available,
+                    "inr_total": total,
+                    "raw": balances,
+                }
 
         if usd_entry is not None:
             usd_avail = float(usd_entry.get("available_balance", 0.0))

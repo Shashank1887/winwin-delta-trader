@@ -431,3 +431,18 @@ def test_expired_signature_auto_syncs_server_time_and_retries() -> None:
     assert mock_session.request.call_count == 2
     retry_headers = mock_session.request.call_args_list[1].kwargs["headers"]
     assert abs(int(retry_headers["timestamp"]) - server_ts) <= 1
+
+
+def test_wallet_balance_uses_usd_when_inr_row_is_zero() -> None:
+    cfg = TradingConfig(api_key="k", api_secret="s", usd_to_inr_rate=85.0)
+    client = DeltaIndiaClient(cfg)
+    client._request = MagicMock(
+        return_value=[
+            {"asset_symbol": "USD", "balance": "12.0", "available_balance": "12.0"},
+            {"asset_symbol": "INR", "balance": "0", "available_balance": "0"},
+        ]
+    )
+    bal = client.fetch_inr_wallet_balance()
+    assert bal["currency"] == "USD"
+    assert bal["inr_available"] == 1020.0
+    assert bal["usd_available"] == 12.0
