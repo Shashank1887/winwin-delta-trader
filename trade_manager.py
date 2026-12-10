@@ -155,6 +155,87 @@ class TradeManager:
             self._record_event(f"Switched trading mode to {self.mode}")
 
     @staticmethod
+    def compute_position_stage(
+        pos: Dict[str, Any],
+        default_sl_pct: float = 1.0,
+        default_tp_pct: float = 2.0,
+    ) -> Dict[str, Any]:
+        """Compute SL/TP prices (if missing) and current % progress toward SL or TP."""
+        side = str(pos.get("side", "BUY")).upper()
+        entry = float(pos.get("entry_price") or 0.0)
+        mark = float(pos.get("mark_price") or entry)
+        sl_price = float(pos.get("sl_price") or 0.0)
+        tp_price = float(pos.get("tp_price") or 0.0)
+
+        if entry > 0 and (sl_price <= 0 or tp_price <= 0):
+            calc_sl, calc_tp = TradeManager.compute_sl_tp(
+                side, entry, default_sl_pct, default_tp_pct
+            )
+            if sl_price <= 0:
+                sl_price = calc_sl
+            if tp_price <= 0:
+                tp_price = calc_tp
+
+        if entry <= 0:
+            return {
+                "sl_price": sl_price,
+                "tp_price": tp_price,
+                "move_pct": 0.0,
+                "stage_label": "0.00% (Entry)",
+            }
+
+        direction = 1.0 if side == "BUY" else -1.0
+        move_pct = ((mark - entry) / entry) * 100.0 * direction
+
+        if move_pct > 0.0001:
+            tp_span_pct = abs((tp_price - entry) / entry) * 100.0 or default_tp_pct
+            pct_to_tp = (move_pct / tp_span_pct) * 100.0 if tp_span_pct > 0 else 0.0
+            label = f"+{move_pct:.2f}% ({pct_to_tp:.0f}% to TP)"
+        elif move_pct < -0.0001:
+            sl_span_pct = abs((entry - sl_price) / entry) * 100.0 or default_sl_pct
+            pct_to_sl = (abs(move_pct) / sl_span_pct) * 100.0 if sl_span_pct > 0 else 0.0
+            label = f"{move_pct:.2f}% ({pct_to_sl:.0f}% to SL)"
+        else:
+            label = "0.00% (At Entry)"
+
+        return {
+            "sl_price": sl_price,
+            "tp_price": tp_price,
+            "move_pct": round(move_pct, 2),
+            "stage_label": label,
+        }
+
+    def get_trade_dates(self, mode: Optional[str] = None) -> List[str]:
+        """Return sorted unique YYYY-MM-DD dates that have trades for the given mode."""
+        target_mode = (mode or self.mode).upper()
+        df = self.load_trades_df()
+        if df.empty:
+            return []
+        filtered = df[df["mode"] == target_mode]
+        if filtered.empty:
+            return []
+        dates = (
+            filtered["timestamp"]
+            .astype(str)
+            .str.slice(0, 10)
+            .loc[lambda s: s.str.len() == 10]
+            .unique()
+            .tolist()
+        )
+        return sorted(dates)
+
+    def get_trades_for_date(self, date_str: str, mode: Optional[str] = None) -> pd.DataFrame:
+        """Return trade history rows filtered by active mode and YYYY-MM-DD date."""
+        target_mode = (mode or self.mode).upper()
+        df = self.load_trades_df()
+        if df.empty:
+            return df
+        mask = (df["mode"] == target_mode) & (
+            df["timestamp"].astype(str).str.startswith(date_str)
+        )
+        return df[mask].copy()
+
+    @staticmethod
     def calculate_pnl_inr(
         side: str,
         entry_price: float,
@@ -183,7 +264,7 @@ class TradeManager:
         else:
             sl_price = entry_price * (1.0 + sl_pct / 100.0)
             tp_price = entry_price * (1.0 - tp_pct / 100.0)
-        return round(sl_price, 4), round(tp_price, 4)
+        return round(sl_price, 8), round(tp_price, 8)
 
     def get_paper_balance_inr(self) -> float:
         """Return virtual INR cash + realized PnL (starting ₹30,000)."""
@@ -215,7 +296,71 @@ class TradeManager:
 
         if not self.config.has_credentials:
             return []
-        return self.client.fetch_open_positions()
+        positions = self.client.fetch_open_positions()
+        if not positions:
+            return positions
+
+        # Enrich LIVE positions with resting SL/TP trigger prices from CSV and/or open Delta orders
+        df = self.load_trades_df()
+        open_csv: Dict[str, Dict[str, float]] = {}
+        if not df.empty:
+            live_open = df[(df["mode"] == "LIVE") & (df["status"] == "OPEN")]
+            for _, row in live_open.iterrows():
+                sym_k = str(row["symbol"]).upper()
+                open_csv[sym_k] = {
+                    "sl_price": float(row["sl_price"]) if pd.notna(row["sl_price"]) else 0.0,
+                    "tp_price": float(row["tp_price"]) if pd.notna(row["tp_price"]) else 0.0,
+                }
+
+        orders_by_pid: Dict[int, List[Dict[str, Any]]] = {}
+        try:
+            open_orders = self.client.fetch_open_orders()
+            if isinstance(open_orders, list):
+                for order in open_orders:
+                    pid = int(order.get("product_id") or 0)
+                    orders_by_pid.setdefault(pid, []).append(order)
+        except Exception:
+            pass
+
+        for pos in positions:
+            sym_k = str(pos.get("symbol", "")).upper()
+            pid = int(pos.get("product_id") or 0)
+            entry = float(pos.get("entry_price") or 0.0)
+            side = str(pos.get("side", "BUY")).upper()
+
+            if sym_k in open_csv:
+                if open_csv[sym_k]["sl_price"] > 0:
+                    pos["sl_price"] = open_csv[sym_k]["sl_price"]
+                if open_csv[sym_k]["tp_price"] > 0:
+                    pos["tp_price"] = open_csv[sym_k]["tp_price"]
+
+            for order in orders_by_pid.get(pid, []):
+                stop_px_raw = order.get("stop_price") or order.get("limit_price")
+                if not stop_px_raw:
+                    continue
+                stop_px = float(stop_px_raw)
+                stop_type = str(order.get("stop_order_type", "")).lower()
+                if "stop_loss" in stop_type:
+                    pos["sl_price"] = stop_px
+                    pos["sl_order_id"] = int(order.get("id") or 0)
+                elif "take_profit" in stop_type:
+                    pos["tp_price"] = stop_px
+                    pos["tp_order_id"] = int(order.get("id") or 0)
+                elif entry > 0 and stop_px > 0:
+                    if side == "BUY":
+                        if stop_px < entry:
+                            pos.setdefault("sl_price", stop_px)
+                            pos.setdefault("sl_order_id", int(order.get("id") or 0))
+                        elif stop_px > entry:
+                            pos.setdefault("tp_price", stop_px)
+                    else:
+                        if stop_px > entry:
+                            pos.setdefault("sl_price", stop_px)
+                            pos.setdefault("sl_order_id", int(order.get("id") or 0))
+                        elif stop_px < entry:
+                            pos.setdefault("tp_price", stop_px)
+
+        return positions
 
     def _reconcile_live_closed_trades(
         self, live_positions: List[Dict[str, Any]], mark_prices: Dict[str, float]
@@ -492,6 +637,76 @@ class TradeManager:
             f"LIVE OPENED {side} {sym} ({contracts} cts @ {fill_price:,.2f}, Order #{order_id})"
         )
 
+    def _recently_closed_symbols(self, cooldown_minutes: int) -> set[str]:
+        """Return symbols closed within cooldown_minutes in the active mode."""
+        if cooldown_minutes <= 0:
+            return set()
+        df = self.load_trades_df()
+        if df.empty:
+            return set()
+        closed_df = df[(df["mode"] == self.mode) & (df["status"] == "CLOSED")]
+        if closed_df.empty:
+            return set()
+        now_ist = datetime.now(IST)
+        recent: set[str] = set()
+        for _, row in closed_df.iterrows():
+            ts_str = str(row["timestamp"]).strip()
+            if not ts_str:
+                continue
+            try:
+                ts_dt = datetime.strptime(ts_str[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)
+                if (now_ist - ts_dt).total_seconds() < cooldown_minutes * 60:
+                    recent.add(str(row["symbol"]).upper())
+            except ValueError:
+                continue
+        return recent
+
+    def _apply_breakeven_protection(
+        self,
+        positions: List[Dict[str, Any]],
+        mark_prices: Dict[str, float],
+        events: List[str],
+    ) -> None:
+        """Shift SL to entry (+0.1% fee buffer) once position reaches >= 50% of its TP target."""
+        for pos in positions:
+            sym = str(pos.get("symbol", "")).upper()
+            side = str(pos.get("side", "BUY")).upper()
+            entry = float(pos.get("entry_price") or 0.0)
+            sl_px = float(pos.get("sl_price") or 0.0)
+            tp_px = float(pos.get("tp_price") or 0.0)
+            mark = float(mark_prices.get(sym, pos.get("mark_price") or entry))
+            if entry <= 0 or tp_px <= 0 or sl_px <= 0:
+                continue
+
+            direction = 1.0 if side == "BUY" else -1.0
+            move_pct = ((mark - entry) / entry) * 100.0 * direction
+            tp_span_pct = abs((tp_px - entry) / entry) * 100.0
+            if tp_span_pct <= 0 or move_pct < tp_span_pct * 0.5:
+                continue
+
+            be_price = round(entry * (1.0 + 0.001 * direction), 8)
+            needs_move = (sl_px < entry) if side == "BUY" else (sl_px > entry)
+            if not needs_move:
+                continue
+
+            if self.mode == "PAPER" and sym in self.paper_positions:
+                self.paper_positions[sym]["sl_price"] = be_price
+                self._update_trade_row(self.paper_positions[sym]["trade_id"], {"sl_price": be_price})
+                events.append(self._record_event(f"Breakeven SL locked on {sym} @ {be_price:.6g}"))
+            elif self.mode == "LIVE":
+                sl_order_id = int(pos.get("sl_order_id") or 0)
+                pid = int(pos.get("product_id") or 0)
+                if sl_order_id > 0 and pid > 0 and hasattr(self.client, "update_order_stop_price"):
+                    try:
+                        ticker = self.client._product_cache.get(sym) or self.client.fetch_ticker(sym)
+                        tick_size = float(ticker.get("tick_size", 0.01))
+                        self.client.update_order_stop_price(sl_order_id, pid, be_price, tick_size)
+                        events.append(
+                            self._record_event(f"LIVE Breakeven SL moved on {sym} @ {be_price:.6g}")
+                        )
+                    except Exception:
+                        pass
+
     def on_tick(
         self,
         signals: Dict[str, Dict[str, Any]],
@@ -502,12 +717,22 @@ class TradeManager:
         tp_pct: float,
         daily_profit_target_inr: float,
         max_daily_loss_inr: float,
+        use_auto_sl_tp: bool = False,
+        breakeven_protect: bool = False,
+        cooldown_minutes: int = 0,
+        max_open_positions: Optional[int] = None,
+        check_min_margin: bool = False,
     ) -> List[str]:
         """Run one scan/execution cycle: monitor SL/TP, enforce limits, and enter new signals."""
         events: List[str] = []
 
-        # 1. Monitor open PAPER SL/TP hits on every tick
+        # 1. Monitor open SL/TP hits & breakeven trailing protection
+        open_positions: List[Dict[str, Any]] = []
         if self.mode == "PAPER":
+            if breakeven_protect and self.paper_positions:
+                self._apply_breakeven_protection(
+                    list(self.paper_positions.values()), mark_prices, events
+                )
             for sym in list(self.paper_positions.keys()):
                 pos = self.paper_positions[sym]
                 mark = mark_prices.get(sym)
@@ -531,10 +756,13 @@ class TradeManager:
                         closed = self.close_paper_position(sym, mark, exit_reason="TAKE_PROFIT")
                         if closed:
                             events.append(f"TP hit on {sym}")
+            open_positions = self.get_open_positions(mark_prices)
         else:
             try:
-                live_pos = self.get_open_positions(mark_prices)
-                self._reconcile_live_closed_trades(live_pos, mark_prices)
+                open_positions = self.get_open_positions(mark_prices)
+                self._reconcile_live_closed_trades(open_positions, mark_prices)
+                if breakeven_protect and open_positions:
+                    self._apply_breakeven_protection(open_positions, mark_prices, events)
             except DeltaAPIError as exc:
                 events.append(self._record_event(f"Live position sync warning: {exc}"))
                 return events
@@ -544,7 +772,10 @@ class TradeManager:
             return events
 
         paused, pause_reason = self.check_daily_limits(
-            daily_profit_target_inr, max_daily_loss_inr, mark_prices
+            daily_profit_target_inr,
+            max_daily_loss_inr,
+            mark_prices,
+            open_positions=open_positions,
         )
         if paused:
             if pause_reason != self.halt_reason:
@@ -552,18 +783,37 @@ class TradeManager:
                 events.append(self._record_event(pause_reason))
             return events
 
-        # 3. Prevent duplicate open positions and act on fresh BUY/SELL signals
-        active_symbols = {p["symbol"].upper() for p in self.get_open_positions(mark_prices)}
+        # 3. Prevent duplicate open positions, enforce max positions, cooldown & affordability
+        active_symbols = {p["symbol"].upper() for p in open_positions}
+        cooldown_symbols = self._recently_closed_symbols(cooldown_minutes)
 
         for sym, sig_info in signals.items():
+            if max_open_positions is not None and len(active_symbols) >= max_open_positions:
+                break
             signal = sig_info.get("signal", "HOLD")
             if signal not in ("BUY", "SELL"):
                 continue
-            if sym.upper() in active_symbols:
+            if sym.upper() in active_symbols or sym.upper() in cooldown_symbols:
                 continue
             mark = mark_prices.get(sym)
             if not mark:
                 continue
+
+            if check_min_margin and hasattr(self.client, "estimate_min_contract_margin_inr"):
+                try:
+                    min_m = self.client.estimate_min_contract_margin_inr(sym, leverage, mark)
+                    if isinstance(min_m, (int, float)) and min_m > margin_inr * 1.15:
+                        events.append(
+                            self._record_event(
+                                f"Skipped {sym}: 1 contract needs ₹{min_m:,.0f} > ₹{margin_inr:,.0f} margin"
+                            )
+                        )
+                        continue
+                except Exception:
+                    pass
+
+            eff_sl = float(sig_info.get("auto_sl_pct") or sl_pct) if use_auto_sl_tp else sl_pct
+            eff_tp = float(sig_info.get("auto_tp_pct") or tp_pct) if use_auto_sl_tp else tp_pct
 
             try:
                 self._open_trade(
@@ -572,11 +822,11 @@ class TradeManager:
                     mark_price=mark,
                     margin_inr=margin_inr,
                     leverage=leverage,
-                    sl_pct=sl_pct,
-                    tp_pct=tp_pct,
+                    sl_pct=eff_sl,
+                    tp_pct=eff_tp,
                 )
                 active_symbols.add(sym.upper())
-                events.append(f"Opened {signal} {sym}")
+                events.append(f"Opened {signal} {sym} (SL {eff_sl:.1f}% / TP {eff_tp:.1f}%)")
             except DeltaAPIError as exc:
                 events.append(self._record_event(f"Order error on {sym}: {exc}"))
 

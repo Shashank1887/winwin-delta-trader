@@ -446,3 +446,217 @@ def test_wallet_balance_uses_usd_when_inr_row_is_zero() -> None:
     assert bal["currency"] == "USD"
     assert bal["inr_available"] == 1020.0
     assert bal["usd_available"] == 12.0
+
+
+def test_position_stage_and_date_mode_history_filters(tmp_path: Path) -> None:
+    log_file = tmp_path / "filter_trades.csv"
+    cfg = TradingConfig(api_key="", api_secret="", trades_log_path=log_file)
+    client = DeltaIndiaClient(cfg)
+    tm = TradeManager(client=client, config=cfg, mode="PAPER")
+
+    # Stage toward TP (+1% on 2% TP = 50% to TP)
+    stage_tp = TradeManager.compute_position_stage(
+        {
+            "side": "BUY",
+            "entry_price": 100.0,
+            "mark_price": 101.0,
+            "sl_price": 99.0,
+            "tp_price": 102.0,
+        }
+    )
+    assert stage_tp["move_pct"] == 1.0
+    assert "50% to TP" in stage_tp["stage_label"]
+
+    # Stage toward SL (-0.5% on 1% SL = 50% to SL) with fallback SL/TP
+    stage_sl = TradeManager.compute_position_stage(
+        {"side": "SELL", "entry_price": 100.0, "mark_price": 100.5},
+        default_sl_pct=1.0,
+        default_tp_pct=2.0,
+    )
+    assert stage_sl["move_pct"] == -0.5
+    assert "50% to SL" in stage_sl["stage_label"]
+
+    # Seed PAPER and LIVE rows across two dates
+    pd.DataFrame(
+        [
+            {
+                "trade_id": "p1",
+                "timestamp": "2026-12-09 10:00:00",
+                "mode": "PAPER",
+                "symbol": "ETHUSD",
+                "side": "BUY",
+                "contracts": 1,
+                "leverage": 3,
+                "margin_inr": 400.0,
+                "entry_price": 2000.0,
+                "exit_price": 2040.0,
+                "sl_price": 1980.0,
+                "tp_price": 2040.0,
+                "status": "CLOSED",
+                "exit_reason": "TAKE_PROFIT",
+                "pnl_inr": 24.0,
+                "order_id": "PAPER-p1",
+            },
+            {
+                "trade_id": "l1",
+                "timestamp": "2026-12-10 11:00:00",
+                "mode": "LIVE",
+                "symbol": "XRPUSD",
+                "side": "SELL",
+                "contracts": 5,
+                "leverage": 3,
+                "margin_inr": 400.0,
+                "entry_price": 2.0,
+                "exit_price": 1.96,
+                "sl_price": 2.02,
+                "tp_price": 1.96,
+                "status": "CLOSED",
+                "exit_reason": "TAKE_PROFIT",
+                "pnl_inr": 24.0,
+                "order_id": "LIVE-1",
+            },
+        ]
+    ).to_csv(log_file, index=False)
+
+    assert tm.get_trade_dates(mode="PAPER") == ["2026-12-09"]
+    assert tm.get_trade_dates(mode="LIVE") == ["2026-12-10"]
+    assert len(tm.get_trades_for_date("2026-12-09", mode="PAPER")) == 1
+    assert len(tm.get_trades_for_date("2026-12-10", mode="PAPER")) == 0
+    assert len(tm.get_trades_for_date("2026-12-10", mode="LIVE")) == 1
+
+
+def test_app_removes_intraday_pnl_and_shows_stage_and_calendar(tmp_path: Path) -> None:
+    sample_df = _make_ohlcv_df(np.linspace(60000.0, 61000.0, 230).tolist())
+    log_file = tmp_path / "ui_stage_trades.csv"
+    cfg = TradingConfig(api_key="", api_secret="", trades_log_path=log_file)
+    mock_client = MagicMock(spec=DeltaIndiaClient)
+    mock_client.config = cfg
+    mock_client.get_public_ip.return_value = "114.143.218.196"
+    mock_client.fetch_perpetual_tickers.return_value = [
+        {
+            "symbol": "BTCUSD",
+            "mark_price": 60600.0,
+            "mark_change_24h": 1.0,
+            "turnover_usd": 1480000000.0,
+            "product_id": 27,
+            "contract_value": 0.001,
+            "tick_size": 0.5,
+            "product_trading_status": "operational",
+        }
+    ]
+    mock_client.fetch_ohlcv_batch.return_value = ({"BTCUSD": sample_df}, [])
+
+    tm = TradeManager(client=mock_client, config=cfg, mode="PAPER")
+    tm.paper_positions["BTCUSD"] = {
+        "trade_id": "open1",
+        "timestamp": "2026-12-10 15:00:00",
+        "symbol": "BTCUSD",
+        "side": "BUY",
+        "contracts": 1,
+        "leverage": 3,
+        "margin_inr": 400.0,
+        "entry_price": 60000.0,
+        "sl_price": 59400.0,
+        "tp_price": 61200.0,
+        "mark_price": 60600.0,
+        "unrealized_pnl_inr": 12.0,
+    }
+
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=30)
+    at.session_state["config"] = cfg
+    at.session_state["client"] = mock_client
+    at.session_state["trade_manager"] = tm
+
+    at.run(timeout=30)
+    assert not at.exception
+    assert not any("Intraday cumulative PnL" in sub.value for sub in at.subheader)
+    pos_df = at.dataframe[1].value
+    assert "sl_tp_stage" in pos_df.columns
+    assert "to TP" in pos_df["sl_tp_stage"].iloc[0]
+
+
+def test_subcent_sl_tp_breakeven_cooldown_and_affordability(tmp_path: Path) -> None:
+    from strategy import compute_strategic_sl_tp_pct
+
+    # Sub-cent precision (e.g. AKEUSD 0.0006) must not collapse SL/TP to entry
+    sl_px, tp_px = TradeManager.compute_sl_tp("BUY", 0.0006, sl_pct=1.0, tp_pct=2.5)
+    assert sl_px < 0.0006 < tp_px
+
+    # ATR strategic SL/TP clamped to 0.6%..1.5% with 2.5x RR
+    s_low, t_low = compute_strategic_sl_tp_pct(100.0, 0.1)
+    assert (s_low, t_low) == (0.6, 1.5)
+    s_high, t_high = compute_strategic_sl_tp_pct(100.0, 5.0)
+    assert (s_high, t_high) == (1.5, 3.75)
+
+    log_file = tmp_path / "guard_trades.csv"
+    cfg = TradingConfig(api_key="", api_secret="", trades_log_path=log_file)
+    client = DeltaIndiaClient(cfg)
+    client.calculate_contract_size = MagicMock(return_value=1)
+    client.estimate_min_contract_margin_inr = MagicMock(
+        side_effect=lambda sym, lev, px: 1350.0 if sym == "BTCUSD" else 140.0
+    )
+
+    tm = TradeManager(client=client, config=cfg, mode="PAPER")
+
+    # BTCUSD requires 1350 > 400 margin -> skipped; ETHUSD & XRPUSD fit, capped at max_open_positions=1
+    events = tm.on_tick(
+        signals={
+            "BTCUSD": {"signal": "BUY", "auto_sl_pct": 0.8, "auto_tp_pct": 2.0},
+            "ETHUSD": {"signal": "BUY", "auto_sl_pct": 0.8, "auto_tp_pct": 2.0},
+            "XRPUSD": {"signal": "BUY", "auto_sl_pct": 0.8, "auto_tp_pct": 2.0},
+        },
+        mark_prices={"BTCUSD": 60000.0, "ETHUSD": 2000.0, "XRPUSD": 1.0},
+        margin_inr=400.0,
+        leverage=2,
+        sl_pct=1.0,
+        tp_pct=2.0,
+        daily_profit_target_inr=100.0,
+        max_daily_loss_inr=50.0,
+        use_auto_sl_tp=True,
+        breakeven_protect=True,
+        cooldown_minutes=30,
+        max_open_positions=1,
+        check_min_margin=True,
+    )
+    assert list(tm.paper_positions.keys()) == ["ETHUSD"]
+    assert any("Skipped BTCUSD" in e for e in events)
+    assert tm.paper_positions["ETHUSD"]["sl_price"] == 1984.0
+    assert tm.paper_positions["ETHUSD"]["tp_price"] == 2040.0
+
+    # Price moves +1.0% (+50% of 2.0% TP) -> breakeven shifts SL above 2000.0
+    tm.on_tick(
+        signals={"ETHUSD": {"signal": "HOLD"}},
+        mark_prices={"ETHUSD": 2020.0},
+        margin_inr=400.0,
+        leverage=2,
+        sl_pct=1.0,
+        tp_pct=2.0,
+        daily_profit_target_inr=100.0,
+        max_daily_loss_inr=50.0,
+        use_auto_sl_tp=True,
+        breakeven_protect=True,
+        cooldown_minutes=30,
+        max_open_positions=1,
+        check_min_margin=True,
+    )
+    assert tm.paper_positions["ETHUSD"]["sl_price"] > 2000.0
+
+    # Close ETHUSD manually -> cooldown prevents immediate re-entry for 30m
+    tm.close_paper_position("ETHUSD", 2020.0, exit_reason="MANUAL_CLOSE")
+    tm.on_tick(
+        signals={"ETHUSD": {"signal": "BUY", "auto_sl_pct": 0.8, "auto_tp_pct": 2.0}},
+        mark_prices={"ETHUSD": 2020.0},
+        margin_inr=400.0,
+        leverage=2,
+        sl_pct=1.0,
+        tp_pct=2.0,
+        daily_profit_target_inr=100.0,
+        max_daily_loss_inr=50.0,
+        use_auto_sl_tp=True,
+        breakeven_protect=True,
+        cooldown_minutes=30,
+        max_open_positions=1,
+        check_min_margin=True,
+    )
+    assert "ETHUSD" not in tm.paper_positions

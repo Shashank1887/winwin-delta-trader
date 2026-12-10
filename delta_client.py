@@ -8,6 +8,7 @@ import json
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
@@ -423,10 +424,25 @@ class DeltaIndiaClient:
     def round_to_tick(price: float, tick_size: float) -> str:
         """Format price rounded cleanly to the contract's tick size."""
         if tick_size <= 0:
-            return f"{price:.2f}"
+            return f"{price:.4f}"
         rounded = round(price / tick_size) * tick_size
-        decimals = max(0, -int(math.floor(math.log10(tick_size)))) if tick_size < 1 else 2
+        exp = Decimal(str(tick_size)).normalize().as_tuple().exponent
+        decimals = max(0, -int(exp)) if isinstance(exp, int) and tick_size < 1 else 2
         return f"{rounded:.{decimals}f}"
+
+    def estimate_min_contract_margin_inr(
+        self,
+        symbol: str,
+        leverage: int,
+        mark_price: float,
+        contract_value: Optional[float] = None,
+    ) -> float:
+        """Estimate minimum INR margin required for 1 contract at the chosen leverage."""
+        if contract_value is None:
+            ticker = self._product_cache.get(symbol.upper()) or self.fetch_ticker(symbol)
+            contract_value = float(ticker.get("contract_value", 0.001))
+        one_contract_inr = mark_price * float(contract_value) * self.config.usd_to_inr_rate
+        return round(one_contract_inr / max(1, int(leverage)), 2)
 
     def calculate_contract_size(
         self,
@@ -473,6 +489,32 @@ class DeltaIndiaClient:
             "bracket_stop_trigger_method": "mark_price",
         }
         return self._request("POST", "/v2/orders", body=payload, authenticated=True)
+
+    def fetch_open_orders(self, product_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Fetch active open/pending orders (including bracket SL/TP legs)."""
+        params: Dict[str, Any] = {"states": "open,pending"}
+        if product_id is not None:
+            params["product_id"] = int(product_id)
+        return self._request("GET", "/v2/orders", params=params, authenticated=True) or []
+
+    def update_order_stop_price(
+        self,
+        order_id: int,
+        product_id: int,
+        new_stop_price: float,
+        tick_size: float = 0.01,
+    ) -> Dict[str, Any]:
+        """Edit an active stop-loss order's trigger price (e.g. move SL to breakeven)."""
+        return self._request(
+            "PUT",
+            "/v2/orders",
+            body={
+                "id": int(order_id),
+                "product_id": int(product_id),
+                "stop_price": self.round_to_tick(new_stop_price, tick_size),
+            },
+            authenticated=True,
+        )
 
     def close_position(
         self,

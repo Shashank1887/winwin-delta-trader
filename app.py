@@ -10,6 +10,7 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
+from calendar_widget import trade_history_calendar
 from config import (
     AUTO_REFRESH_SECONDS,
     DEFAULT_CONTRACTS,
@@ -77,6 +78,7 @@ def cached_market_snapshot(
     _client: DeltaIndiaClient,
     symbols: tuple[str, ...],
     timeframe: str,
+    strict_mode: bool = True,
 ) -> Dict[str, Any]:
     """Fetch 15m OHLCV candles, live mark prices, and strategy signals for selected contracts."""
     signals: Dict[str, Dict[str, Any]] = {}
@@ -115,7 +117,7 @@ def cached_market_snapshot(
             if mark <= 0 and not df.empty:
                 mark = float(df["close"].iloc[-1])
             mark_prices[sym] = mark
-            sig = generate_signal(df)
+            sig = generate_signal(df, strict_mode=strict_mode)
             sig["mark_price"] = mark
             sig["change_24h"] = float(ticker.get("mark_change_24h") or 0.0)
             sig["turnover_m_usd"] = round(float(ticker.get("turnover_usd") or 0.0) / 1_000_000.0, 2)
@@ -178,6 +180,25 @@ with st.sidebar:
     all_symbols = [str(item["symbol"]) for item in universe]
     total_available = len(all_symbols)
 
+    if st.button(
+        "Apply ₹1,000 Safe Preset",
+        icon=":material/shield:",
+        width="stretch",
+        key="preset_1000_btn",
+    ):
+        safe_pairs = [
+            s for s in ("ETHUSD", "XRPUSD", "DOGEUSD", "XAUTUSD", "PAXGUSD") if s in all_symbols
+        ]
+        st.session_state["scan_scope"] = "Custom Selection"
+        st.session_state["selected_contracts"] = safe_pairs or all_symbols[:3]
+        st.session_state["leverage_slider"] = 2
+        st.session_state["margin_inr_input"] = 300.0
+        st.session_state["max_open_input"] = 2
+        st.session_state["daily_target_input"] = 100.0
+        st.session_state["max_loss_input"] = 50.0
+        st.session_state["strategic_mode_toggle"] = True
+        st.toast("₹1,000 Safe Preset applied (2x, ₹300 margin, max 2 trades).", icon=":material/check_circle:")
+
     scan_scope = st.selectbox(
         "Market universe",
         options=[
@@ -230,23 +251,41 @@ with st.sidebar:
         key="margin_inr_input",
     )
 
+    strategic_mode = st.toggle(
+        "Strategic Auto SL/TP (ATR 1:2.5 + Breakeven)",
+        value=True,
+        key="strategic_mode_toggle",
+        help="Uses confirmed closed 15m candle + 200 EMA slope + ATR(14) SL (0.6%-1.5%) & TP (2.5x) + auto breakeven at +50% to TP + 30m cooldown.",
+    )
+
+    max_open_positions = st.number_input(
+        "Max concurrent trades",
+        min_value=1,
+        max_value=5,
+        value=2,
+        step=1,
+        key="max_open_input",
+    )
+
     col_sl, col_tp = st.columns(2)
     with col_sl:
         sl_pct = st.number_input(
-            "Stop-loss %",
+            "Fallback SL %",
             min_value=0.1,
             max_value=25.0,
             value=DEFAULT_STOP_LOSS_PCT,
             step=0.1,
+            disabled=strategic_mode,
             key="sl_pct_input",
         )
     with col_tp:
         tp_pct = st.number_input(
-            "Take-profit %",
+            "Fallback TP %",
             min_value=0.1,
             max_value=50.0,
             value=DEFAULT_TAKE_PROFIT_PCT,
             step=0.1,
+            disabled=strategic_mode,
             key="tp_pct_input",
         )
 
@@ -333,7 +372,9 @@ def render_live_dashboard() -> None:
     if symbols:
         if manual_scan:
             cached_market_snapshot.clear()
-        snapshot = cached_market_snapshot(client, symbols, config.timeframe)
+        snapshot = cached_market_snapshot(
+            client, symbols, config.timeframe, strict_mode=strategic_mode
+        )
         signals = snapshot["signals"]
         mark_prices = snapshot["mark_prices"]
         fetch_errors = snapshot["errors"]
@@ -350,6 +391,11 @@ def render_live_dashboard() -> None:
                 tp_pct=tp_pct,
                 daily_profit_target_inr=daily_profit_target,
                 max_daily_loss_inr=max_daily_loss,
+                use_auto_sl_tp=strategic_mode,
+                breakeven_protect=strategic_mode,
+                cooldown_minutes=30 if strategic_mode else 0,
+                max_open_positions=int(max_open_positions),
+                check_min_margin=True,
             )
             for evt in tick_events:
                 st.toast(evt, icon=":material/notifications:")
@@ -472,6 +518,8 @@ def render_live_dashboard() -> None:
                         "21 EMA": info["ema_21"],
                         "200 EMA": info["ema_200"],
                         "RSI (14)": info["rsi_14"],
+                        "Auto SL %": info.get("auto_sl_pct", sl_pct),
+                        "Auto TP %": info.get("auto_tp_pct", tp_pct),
                         "Trend": info["trend"],
                         "Signal": info["signal"],
                         "Summary": info["reason"],
@@ -504,6 +552,8 @@ def render_live_dashboard() -> None:
                         "21 EMA": st.column_config.NumberColumn("21 EMA", format="$%.4f"),
                         "200 EMA": st.column_config.NumberColumn("200 EMA", format="$%.4f"),
                         "RSI (14)": st.column_config.NumberColumn("RSI (14)", format="%.1f"),
+                        "Auto SL %": st.column_config.NumberColumn("Auto SL", format="%.2f%%"),
+                        "Auto TP %": st.column_config.NumberColumn("Auto TP", format="%.2f%%"),
                     },
                     alt="15m crypto futures screener showing mark prices, EMAs, RSI, and trade signals",
                 )
@@ -512,96 +562,73 @@ def render_live_dashboard() -> None:
         else:
             st.info("Select one or more contracts in the sidebar to view live signals.")
 
-    # Active Positions & Intraday PnL Chart
-    col_pos, col_chart = st.columns([1.25, 1.0])
-
-    with col_pos:
-        with st.container(border=True):
-            st.subheader("Active positions", anchor=False)
-            if open_positions:
-                pos_df = pd.DataFrame(open_positions)
-                display_cols = [
-                    c
-                    for c in (
-                        "symbol",
-                        "side",
-                        "contracts",
-                        "leverage",
-                        "entry_price",
-                        "mark_price",
-                        "sl_price",
-                        "tp_price",
-                        "unrealized_pnl_inr",
-                    )
-                    if c in pos_df.columns
-                ]
-                st.dataframe(
-                    pos_df[display_cols],
-                    hide_index=True,
-                    column_config={
-                        "symbol": "Contract",
-                        "side": "Side",
-                        "contracts": "Qty",
-                        "leverage": "Lev",
-                        "entry_price": st.column_config.NumberColumn("Entry ($)", format="$%.2f"),
-                        "mark_price": st.column_config.NumberColumn("Mark ($)", format="$%.2f"),
-                        "sl_price": st.column_config.NumberColumn("SL ($)", format="$%.2f"),
-                        "tp_price": st.column_config.NumberColumn("TP ($)", format="$%.2f"),
-                        "unrealized_pnl_inr": st.column_config.NumberColumn(
-                            "Unrealized PnL (INR)", format="₹%.2f"
-                        ),
-                    },
-                    alt="Currently open futures positions with stop-loss, take-profit, and unrealized PnL",
+    # Active Positions (full width, no Intraday cumulative PnL chart)
+    with st.container(border=True):
+        st.subheader("Active positions", anchor=False)
+        if open_positions:
+            enriched_positions = []
+            for pos in open_positions:
+                stage = TradeManager.compute_position_stage(
+                    pos, default_sl_pct=sl_pct, default_tp_pct=tp_pct
                 )
-
-                with st.container(horizontal=True):
-                    for pos in open_positions:
-                        sym = pos["symbol"]
-                        if st.button(
-                            f"Close {sym}",
-                            icon=":material/close:",
-                            key=f"close_{sym}",
-                        ):
-                            manager.close_single_position(sym, mark_prices.get(sym))
-                            st.toast(f"Closed {sym}", icon=":material/check_circle:")
-                            st.rerun()
-            else:
-                st.info("No active positions right now. Waiting for a 15m BUY or SELL signal.")
-
-    with col_chart:
-        with st.container(border=True):
-            st.subheader("Intraday cumulative PnL", anchor=False)
-            pnl_df = metrics["intraday_series"]
-            if not pnl_df.empty:
-                chart = (
-                    alt.Chart(pnl_df)
-                    .mark_area(
-                        line={"color": "#0F766E"},
-                        color=alt.Gradient(
-                            gradient="linear",
-                            stops=[
-                                alt.GradientStop(color="rgba(15, 118, 110, 0.35)", offset=0),
-                                alt.GradientStop(color="rgba(15, 118, 110, 0.02)", offset=1),
-                            ],
-                            x1=1,
-                            x2=1,
-                            y1=1,
-                            y2=0,
-                        ),
-                    )
-                    .encode(
-                        x=alt.X("timestamp:N", title="Trade time"),
-                        y=alt.Y("cumulative_pnl_inr:Q", title="Cumulative PnL (INR)"),
-                        tooltip=["timestamp", "cumulative_pnl_inr"],
-                    )
-                    .properties(height=240)
+                enriched_positions.append(
+                    {
+                        **pos,
+                        "sl_price": stage["sl_price"],
+                        "tp_price": stage["tp_price"],
+                        "sl_tp_stage": stage["stage_label"],
+                    }
                 )
-                st.altair_chart(
-                    chart,
-                    alt="Intraday cumulative PnL progression in INR",
+            pos_df = pd.DataFrame(enriched_positions)
+            display_cols = [
+                c
+                for c in (
+                    "symbol",
+                    "side",
+                    "contracts",
+                    "leverage",
+                    "entry_price",
+                    "mark_price",
+                    "sl_price",
+                    "tp_price",
+                    "sl_tp_stage",
+                    "unrealized_pnl_inr",
                 )
-            else:
-                st.info("Intraday PnL chart will appear after your first closed trade today.")
+                if c in pos_df.columns
+            ]
+            st.dataframe(
+                pos_df[display_cols],
+                hide_index=True,
+                column_config={
+                    "symbol": "Contract",
+                    "side": "Side",
+                    "contracts": "Qty",
+                    "leverage": "Lev",
+                    "entry_price": st.column_config.NumberColumn("Entry ($)", format="$%.4f"),
+                    "mark_price": st.column_config.NumberColumn("Mark ($)", format="$%.4f"),
+                    "sl_price": st.column_config.NumberColumn("SL ($)", format="$%.4f"),
+                    "tp_price": st.column_config.NumberColumn("TP ($)", format="$%.4f"),
+                    "sl_tp_stage": "SL / TP Stage",
+                    "unrealized_pnl_inr": st.column_config.NumberColumn(
+                        "Unrealized PnL (INR)", format="₹%.2f"
+                    ),
+                },
+                alt="Currently open futures positions with SL, TP, current stage percentage, and unrealized PnL",
+            )
+
+            with st.container(horizontal=True):
+                for pos in open_positions:
+                    sym = pos["symbol"]
+                    if st.button(
+                        f"Close {sym}",
+                        icon=":material/close:",
+                        key=f"close_{sym}",
+                    ):
+                        manager.close_single_position(sym, mark_prices.get(sym))
+                        st.toast(f"Closed {sym}", icon=":material/check_circle:")
+                        st.rerun()
+        else:
+            st.info("No active positions right now. Waiting for a 15m BUY or SELL signal.")
 
     # Optional Contract Price + EMA Chart
     if signals:
@@ -638,32 +665,53 @@ def render_live_dashboard() -> None:
     tab_trades, tab_events = st.tabs(["Trade history", "Bot activity log"])
 
     with tab_trades:
-        trades_df = manager.load_trades_df()
-        if not trades_df.empty:
-            recent = trades_df.iloc[::-1].reset_index(drop=True)
-            st.dataframe(
-                recent,
-                hide_index=True,
-                column_config={
-                    "margin_inr": st.column_config.NumberColumn("Margin (INR)", format="₹%.0f"),
-                    "entry_price": st.column_config.NumberColumn("Entry ($)", format="$%.4f"),
-                    "exit_price": st.column_config.NumberColumn("Exit ($)", format="$%.4f"),
-                    "sl_price": st.column_config.NumberColumn("SL ($)", format="$%.4f"),
-                    "tp_price": st.column_config.NumberColumn("TP ($)", format="$%.4f"),
-                    "pnl_inr": st.column_config.NumberColumn("PnL (INR)", format="₹%.2f"),
-                },
-                alt="Complete trade log from delta_trades_log.csv",
+        today_ist = datetime.now(IST).strftime("%Y-%m-%d")
+        active_dates = manager.get_trade_dates(mode=manager.mode)
+
+        col_cal, col_hist = st.columns([1.0, 2.2])
+        with col_cal:
+            selected_date = trade_history_calendar(
+                selected_date=today_ist,
+                today_date=today_ist,
+                active_dates=active_dates,
+                mode=manager.mode,
+                key="history_calendar",
             )
-            st.download_button(
-                "Download trades CSV",
-                data=trades_df.to_csv(index=False).encode("utf-8"),
-                file_name="delta_trades_log.csv",
-                mime="text/csv",
-                icon=":material/download:",
-                key="download_trades_csv",
+
+        with col_hist:
+            day_trades_df = manager.get_trades_for_date(selected_date, mode=manager.mode)
+            st.caption(
+                f"Showing **{manager.mode}** trade history for **{selected_date}** "
+                f"({len(day_trades_df)} trade(s))"
             )
-        else:
-            st.info("No trades logged yet. All paper and live trades save to `delta_trades_log.csv`.")
+            if not day_trades_df.empty:
+                recent = day_trades_df.iloc[::-1].reset_index(drop=True)
+                st.dataframe(
+                    recent,
+                    hide_index=True,
+                    column_config={
+                        "margin_inr": st.column_config.NumberColumn("Margin (INR)", format="₹%.0f"),
+                        "entry_price": st.column_config.NumberColumn("Entry ($)", format="$%.4f"),
+                        "exit_price": st.column_config.NumberColumn("Exit ($)", format="$%.4f"),
+                        "sl_price": st.column_config.NumberColumn("SL ($)", format="$%.4f"),
+                        "tp_price": st.column_config.NumberColumn("TP ($)", format="$%.4f"),
+                        "pnl_inr": st.column_config.NumberColumn("PnL (INR)", format="₹%.2f"),
+                    },
+                    alt=f"{manager.mode} trade log for {selected_date}",
+                )
+                st.download_button(
+                    f"Download {selected_date} CSV",
+                    data=day_trades_df.to_csv(index=False).encode("utf-8"),
+                    file_name=f"delta_{manager.mode.lower()}_trades_{selected_date}.csv",
+                    mime="text/csv",
+                    icon=":material/download:",
+                    key="download_trades_csv",
+                )
+            else:
+                st.info(
+                    f"No **{manager.mode}** trades found for **{selected_date}**. "
+                    "Dates highlighted in green on the calendar have saved trades."
+                )
 
     with tab_events:
         if manager.event_log:
